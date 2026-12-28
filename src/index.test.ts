@@ -176,6 +176,75 @@ describe("createInstance", () => {
     handle.stop();
   });
 
+  describe("a light on several modules", () => {
+    type Double = ReturnType<typeof buildCtx>;
+    const light = (switches: string[], type = "light_onoff", category = "light_toggle"): Double => {
+      const f = buildCtx();
+      Object.assign(f.ctx.equipmentManager, {
+        getByIdWithDetails: (id: string) => ({
+          id,
+          type,
+          orderBindings: switches.map((alias) => ({ alias, category })),
+        }),
+      });
+      return f;
+    };
+    /** What the core's helpers send: every module since Sowel 1.109, the first one before. */
+    const helpers = (f: Double, aliases: string[], errors: string[] = []): Double => {
+      const send = (value: string) => (ids: string[]) => {
+        for (const alias of aliases) f.orderCalls.push({ equipmentId: ids[0], alias, value });
+        return errors;
+      };
+      Object.assign(f.ctx.helpers, { turnOnLights: send("ON"), turnOffLights: send("OFF") });
+      return f;
+    };
+    /** The orders of one whole window, as "alias value". */
+    const sent = async (f: Double): Promise<string[]> => {
+      const handle = createRecipe().createInstance({ ...fixed1, equipments: ["L1"] }, f.ctx as never);
+      await vi.advanceTimersByTimeAsync(6 * 3600_000);
+      handle.stop();
+      return f.orderCalls.map((o) => `${o.alias} ${o.value}`);
+    };
+
+    it("turns every module on, then off, through the core", async () => {
+      for (const category of ["light_toggle", "toggle_power"]) {
+        vi.setSystemTime(new Date("2026-04-19T08:00:00"));
+        const f = helpers(light(["state", "state_2"], "light_dimmable", category), ["state", "state_2"]);
+        expect(await sent(f)).toEqual(["state ON", "state_2 ON", "state OFF", "state_2 OFF"]);
+      }
+    });
+
+    it("on an older Sowel, sends `state` once, as before", async () => {
+      const first = helpers(light(["state", "state_2"]), ["state"]);
+      expect(await sent(first)).toEqual(["state ON", "state OFF"]);
+      vi.setSystemTime(new Date("2026-04-19T08:00:00"));
+      expect(await sent(light(["state", "state_2"]))).toEqual(["state ON", "state OFF"]);
+    });
+
+    it("still sends `state` when the core's first switch is another one, or finds none", async () => {
+      const other = helpers(light(["power1", "state"]), ["power1"]);
+      expect(await sent(other)).toEqual(["power1 ON", "state ON", "power1 OFF", "state OFF"]);
+      vi.setSystemTime(new Date("2026-04-19T08:00:00"));
+      const none = helpers(light(["state", "state_2"]), [], ["none"]);
+      expect(await sent(none)).toEqual(["state ON", "state OFF"]);
+    });
+
+    it("leaves a light with one switch, and any other type, to their own order", async () => {
+      const one = helpers(light(["state"]), ["helper"]);
+      expect(await sent(one)).toEqual(["state ON", "state OFF"]);
+      vi.setSystemTime(new Date("2026-04-19T08:00:00"));
+      const plug = helpers(light(["state", "state_2"], "switch"), ["helper"]);
+      expect(await sent(plug)).toEqual(["state ON", "state OFF"]);
+    });
+
+    it("still logs a refused order it sends itself", async () => {
+      const f = light(["state"]);
+      f.ctx.dispatchOrder = async () => ({ success: false, error: "refused" }) as never;
+      await sent(f);
+      expect(f.logLines).toContain("Erreur ON L1 : refused");
+    });
+  });
+
   it("resolves a sunset-minus-offset start (21:00 - 15 = 20:45)", async () => {
     const recipe = createRecipe();
     const { ctx, orderCalls } = buildCtx({ sunrise: "06:00", sunset: "21:00", isDaylight: true });
