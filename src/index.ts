@@ -88,8 +88,15 @@ interface RecipeStateStore {
   clear(): void;
 }
 
+interface EquipmentDetails {
+  id: string;
+  type: string;
+  orderBindings: Array<{ alias: string; category?: string }>;
+}
+
 interface EquipmentManager {
   getById(id: string): Equipment | null;
+  getByIdWithDetails?(id: string): EquipmentDetails | null;
 }
 
 interface Sunlight {
@@ -117,7 +124,13 @@ interface RecipeContext {
     alias: string,
     value: unknown,
   ): Promise<{ success: boolean; error?: string }>;
-  helpers: { parseDuration(value: unknown): number; getSunlight(): Sunlight };
+  helpers: {
+    parseDuration(value: unknown): number;
+    getSunlight(): Sunlight;
+    /** Drive every module of a light since Sowel 1.109, its first switch before. */
+    turnOnLights?(lightIds: string[], ctx: RecipeContext): string[];
+    turnOffLights?(lightIds: string[], ctx: RecipeContext): string[];
+  };
 }
 
 // ============================================================
@@ -147,6 +160,9 @@ const SUPPORTED_TYPES = [
   "pool_pump",
   "water_heater",
 ];
+
+/** What Sowel calls the order that switches a light, before 1.109.0 and since. */
+const SWITCH_CATEGORIES = ["light_toggle", "toggle_power"];
 
 const KIND_OPTIONS = [
   { value: "time", label: "Fixed time" },
@@ -393,10 +409,28 @@ export function createRecipe(): RecipeDefinition {
         return applyOffset(base, b.offset);
       }
 
+      /**
+       * A light on several modules has one switch per module, and `state` is only
+       * one of them: the core knows how to drive them all. False when `state`
+       * still has to be sent: any other equipment, or a core that did not send it.
+       */
+      function switchModules(id: string, value: "ON" | "OFF"): boolean {
+        const eq = ctx.equipmentManager.getByIdWithDetails?.(id);
+        if (!eq || !eq.type.startsWith("light_")) return false;
+        const switches = eq.orderBindings.filter((o) => SWITCH_CATEGORIES.includes(o.category ?? ""));
+        if (switches.length < 2) return false;
+        const errors =
+          value === "ON"
+            ? ctx.helpers.turnOnLights?.([id], ctx)
+            : ctx.helpers.turnOffLights?.([id], ctx);
+        return errors?.length === 0 && switches[0].alias === "state";
+      }
+
       async function dispatch(value: "ON" | "OFF"): Promise<void> {
         await Promise.all(
           equipmentIds.map(async (id) => {
             try {
+              if (switchModules(id, value)) return;
               const res = await ctx.dispatchOrder(id, "state", value);
               if (res && res.success === false) {
                 ctx.log(`Erreur ${value} ${nameOf(id)} : ${res.error ?? "échec"}`, "error");
